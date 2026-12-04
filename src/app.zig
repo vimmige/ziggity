@@ -5553,7 +5553,7 @@ pub const App = struct {
         // has no meaning in the Branches focus, so it would otherwise bail here.
         var action = blk: {
             const base = actions.fromNormalKey(key, self.config.keymap, self.focus);
-            if (self.branch_commits_active and !self.branch_files_active) {
+            if (self.focus == .branches and self.branch_commits_active and !self.branch_files_active) {
                 if (self.config.keymap.cherry_pick.matches(key)) break :blk actions.Action.cherry_pick;
                 if (self.config.keymap.reset_cherry_pick.matches(key)) break :blk actions.Action.reset_cherry_pick;
             }
@@ -15469,9 +15469,45 @@ test "c cherry-picks in the Branches sub-commits drill, checks out by name on th
     try std.testing.expectEqual(@as(usize, 1), app.copied_commits.items.len);
     try std.testing.expect(app.mode == .normal); // did not open checkout-by-name
 
+    app.focus = .status;
+    try app.handleKey(clear_key);
+    try std.testing.expect(app.isCommitCopied("ccccccc"));
+
     // `C` clears the cherry-pick selection in the drill.
+    app.focus = .branches;
     try app.handleKey(clear_key);
     try std.testing.expectEqual(@as(usize, 0), app.copied_commits.items.len);
+}
+
+test "branch commit drill does not override commit creation in other panels" {
+    const allocator = std.testing.allocator;
+    var files = [_]model.FileStatus{.{
+        .path = @constCast("f.txt"),
+        .short_status = .{ 'M', ' ' },
+        .has_staged = true,
+        .has_unstaged = false,
+        .tracked = true,
+        .added = false,
+        .deleted = false,
+        .conflict = false,
+    }};
+    var app = try testApp(allocator, &files);
+    defer deinitTestApp(&app);
+    var commits = [_]model.Commit{
+        .{ .hash = @constCast("aaaaaaa"), .short_hash = @constCast("aaa"), .author = @constCast("s"), .time = @constCast("now"), .refs = @constCast(""), .subject = @constCast("current branch") },
+    };
+    app.data.commits = &commits;
+    app.branch_commits_active = true;
+
+    for ([_]model.Focus{ .files, .staged, .main }) |focus| {
+        app.focus = focus;
+        app.staging_active = focus == .main;
+        app.mode = .normal;
+        try app.handleKey(.{ .codepoint = 'c' });
+        try std.testing.expectEqual(Mode.commit_prompt, app.mode);
+        try std.testing.expectEqual(@as(usize, 0), app.copied_commits.items.len);
+        try std.testing.expect(app.branch_commits_active);
+    }
 }
 
 test "new-branch prompt remembers a cancelled name and forgets it on create" {
