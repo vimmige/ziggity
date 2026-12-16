@@ -7197,21 +7197,22 @@ pub const App = struct {
         try self.branch_tree.rebuild(self.allocator, entries.items, restore_path);
     }
 
-    /// Bring a drill's tree rows in line with its (possibly just-reloaded) file
-    /// list: rebuild and keep the cursor where it was in tree mode, or drop the
-    /// rows entirely in flat mode. Called whenever a drill's files change.
-    pub fn syncCommitFilesTree(self: *App) !void {
-        if (!self.tree_view) return self.commit_tree.clear(self.allocator);
-        const restore = if (self.commit_tree.selectedRow()) |r| try self.allocator.dupe(u8, r.path) else null;
-        defer if (restore) |p| self.allocator.free(p);
-        try self.rebuildCommitFilesTree(restore);
-    }
-
-    pub fn syncBranchFilesTree(self: *App) !void {
-        if (!self.tree_view) return self.branch_tree.clear(self.allocator);
-        const restore = if (self.branch_tree.selectedRow()) |r| try self.allocator.dupe(u8, r.path) else null;
-        defer if (restore) |p| self.allocator.free(p);
-        try self.rebuildBranchFilesTree(restore);
+    /// Take ownership of `files` even if rebuilding the drill's tree fails.
+    /// In tree view, keep the selected path if it still exists.
+    pub fn replaceDrillFiles(self: *App, comptime which: enum { commit, branch }, files: []model.CommitFile) !void {
+        const current = if (which == .commit) &self.commit_files else &self.branch_files;
+        const tree = if (which == .commit) &self.commit_tree else &self.branch_tree;
+        // Rows borrow the old file paths until the rebuild restores selection.
+        const old = current.*;
+        defer model.deinitCommitFiles(self.allocator, old);
+        current.* = files;
+        if (!self.tree_view) return tree.clear(self.allocator);
+        errdefer tree.clear(self.allocator);
+        const restore = if (tree.selectedRow()) |row| row.path else null;
+        switch (which) {
+            .commit => try self.rebuildCommitFilesTree(restore),
+            .branch => try self.rebuildBranchFilesTree(restore),
+        }
     }
 
     /// Toggle the collapsed state of the directory under the Files-panel cursor.
@@ -21695,6 +21696,22 @@ test "file tree builds rows, selects files, and collapses directories" {
     try std.testing.expect(files[1].has_unstaged);
     try std.testing.expectEqual(@as(usize, 0), app.staged_tree.rows.len);
     try std.testing.expectEqual(@as(usize, 6), app.files_tree.rows.len);
+}
+
+test "refresh keeps the selected drill file when its row moves" {
+    const a = std.testing.allocator;
+    var app = try testApp(a, &.{});
+    defer deinitTestApp(&app);
+    app.tree_view = true;
+
+    inline for (.{ .commit, .branch }) |which| {
+        const tree = if (which == .commit) &app.commit_tree else &app.branch_tree;
+        defer model.deinitCommitFiles(a, if (which == .commit) app.commit_files else app.branch_files);
+        try app.replaceDrillFiles(which, try git_mod.parseCommitFiles(a, "M\x00b\x00"));
+        tree.cursor = 1;
+        try app.replaceDrillFiles(which, try git_mod.parseCommitFiles(a, "A\x00a\x00M\x00b\x00A\x00c\x00"));
+        try std.testing.expectEqualStrings("b", tree.selectedRow().?.path);
+    }
 }
 
 test "commit-files drill tree resolves directory vs file selection" {

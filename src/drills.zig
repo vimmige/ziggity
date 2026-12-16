@@ -18,11 +18,9 @@ pub fn openCommitFiles(app: *App) !void {
         return;
     };
     const files = try app.git.loadCommitFiles(commit.hash);
-    model.deinitCommitFiles(app.allocator, app.commit_files);
-    app.commit_files = files;
+    try app.replaceDrillFiles(.commit, files);
     app.commit_file_index = 0;
     app.commit_files_active = true;
-    try app.syncCommitFilesTree();
     app.resetMainView();
     app.resetListHScroll(.commits);
     try app.updatePreview();
@@ -51,10 +49,8 @@ pub fn reloadCommitFilesAfterRefresh(app: *App) void {
     if (list.len == 0) return deactivateCommitFiles(app);
     const commit = list[@min(app.activeCommitIndex(), list.len - 1)];
     const files = app.git.loadCommitFiles(commit.hash) catch return deactivateCommitFiles(app);
-    model.deinitCommitFiles(app.allocator, app.commit_files);
-    app.commit_files = files;
+    app.replaceDrillFiles(.commit, files) catch return deactivateCommitFiles(app);
     app.commit_file_index = if (app.commit_files.len == 0) 0 else @min(app.commit_file_index, app.commit_files.len - 1);
-    app.syncCommitFilesTree() catch {};
 }
 
 // --- Branches panel: its own drill (branch -> sub-commits -> files) ---
@@ -105,11 +101,9 @@ pub fn openBranchFiles(app: *App) !void {
         return;
     };
     const files = try app.git.loadCommitFiles(commit.hash);
-    model.deinitCommitFiles(app.allocator, app.branch_files);
-    app.branch_files = files;
+    try app.replaceDrillFiles(.branch, files);
     app.branch_file_index = 0;
     app.branch_files_active = true;
-    try app.syncBranchFilesTree();
     app.resetMainView();
     app.resetListHScroll(.branches);
     try app.updatePreview();
@@ -167,8 +161,6 @@ pub fn reloadBranchFilesAfterRefresh(app: *App) void {
     if (app.branch_commits.len == 0) return deactivateBranchFiles(app);
     const commit = app.branch_commits[@min(app.branch_commit_index, app.branch_commits.len - 1)];
     const files = app.git.loadCommitFiles(commit.hash) catch return deactivateBranchFiles(app);
-    model.deinitCommitFiles(app.allocator, app.branch_files);
-    app.branch_files = files;
+    app.replaceDrillFiles(.branch, files) catch return deactivateBranchFiles(app);
     app.branch_file_index = if (app.branch_files.len == 0) 0 else @min(app.branch_file_index, app.branch_files.len - 1);
-    app.syncBranchFilesTree() catch {};
 }
