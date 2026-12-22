@@ -1,4 +1,5 @@
 const std = @import("std");
+const subprocess = @import("subprocess.zig");
 /// Allocations shared with worker threads (preview, worktree, mutation jobs)
 /// use the page allocator, which is thread-safe and independent of the main gpa
 /// (mirrors the network async path in tui.zig). Job specs and results live here.
@@ -1059,13 +1060,16 @@ pub const PreviewJob = struct {
             // refresh. No-op for `log`/`show`/`stash show`.
             try argv.appendSlice(gpa, &.{ "--no-optional-locks", "--literal-pathspecs" });
             try argv.appendSlice(gpa, sec.argv);
-            const res = std.process.run(gpa, io, .{
+            const res = subprocess.run(gpa, io, .{
                 .argv = argv.items,
                 .cwd = .{ .path = root },
                 .environ_map = if (env) |*clean| clean else environ,
                 .stdout_limit = .limited(16 * 1024 * 1024),
                 .stderr_limit = .limited(4 * 1024 * 1024),
-            }) catch continue;
+            }) catch |err| {
+                if (err == error.Canceled) return err;
+                continue;
+            };
             defer gpa.free(res.stdout);
             defer gpa.free(res.stderr);
             const ok = switch (res.term) {
@@ -1331,7 +1335,7 @@ pub const PrStatusSnapshot = struct {
             .gitlab => &.{ "glab", "mr", "list", "--output", "json", "--per-page", "100" },
             .unsupported => return &.{},
         };
-        const result = std.process.run(gpa, io, .{
+        const result = subprocess.run(gpa, io, .{
             .argv = argv,
             .cwd = .{ .path = root },
             .environ_map = environ,
@@ -1356,7 +1360,7 @@ pub const PrStatusSnapshot = struct {
     /// via the Git wrapper) so this throwaway path records nothing and owns no
     /// command log. Errors when there is no origin.
     fn originUrl(gpa: std.mem.Allocator, io: std.Io, environ: *std.process.Environ.Map, root: []u8) ![]u8 {
-        const r = try std.process.run(gpa, io, .{
+        const r = try subprocess.run(gpa, io, .{
             .argv = &.{ "git", "--no-optional-locks", "remote", "get-url", "origin" },
             .cwd = .{ .path = root },
             .environ_map = environ,
@@ -1475,22 +1479,24 @@ pub fn loadRepoDataAsync(gpa: std.mem.Allocator, io: std.Io, environ: *std.proce
     // a big repo) so that when the concurrency limit is reached, it's the cheap
     // commands that fall back to running inline.
     const workers = .{ loadStatusW, loadFilesW, loadCommitsW, loadBranchesW, loadReflogW, loadRemoteBranchesW, loadRemotesW, loadWorktreesW, loadSubmodulesW, loadStashW };
-    var futures: [workers.len]?std.Io.Future(void) = @splat(null);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    var spawned: [workers.len]bool = @splat(true);
     // Spawn concurrently; `concurrent` never blocks — it only fails when the
     // runtime can't take another task (with `std.Io.Threaded`'s default
     // unlimited `concurrent_limit`, that means thread spawn or allocation
     // failure), in which case the loader runs inline below.
     inline for (workers, 0..) |w, i| {
-        futures[i] = io.concurrent(w, .{&ctx}) catch null;
+        group.concurrent(io, w, .{&ctx}) catch {
+            spawned[i] = false;
+        };
     }
     // Run whatever couldn't be spawned inline — after spawning, so it overlaps
     // the concurrent ones rather than serializing them.
     inline for (workers, 0..) |w, i| {
-        if (futures[i] == null) w(&ctx);
+        if (!spawned[i]) w(&ctx);
     }
-    inline for (0..workers.len) |i| {
-        if (futures[i]) |*f| f.await(io);
-    }
+    group.await(io) catch group.cancel(io);
 
     var data = model.RepoData{};
     if (ctx.status) |s| {
@@ -1540,6 +1546,25 @@ pub const ScopedData = struct {
     }
 };
 
+test "cancelling a scope load prevents subsequent scope commands" {
+    const Spawn = struct {
+        fn canceled(ctx: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            const calls: *usize = @ptrCast(@alignCast(ctx.?));
+            calls.* += 1;
+            return error.Canceled;
+        }
+    };
+    var calls: usize = 0;
+    var vtable = std.testing.io.vtable.*;
+    vtable.processSpawn = Spawn.canceled;
+    const io: std.Io = .{ .userdata = &calls, .vtable = &vtable };
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var result = loadScopesAsync(std.testing.allocator, io, &env, @constCast("."), ".git", ScopeSet.init(.{ .files = true, .status = true }), .{}, .date, .date, .all, 200, null);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
 /// Worker-thread entry: load just the requested views on a throwaway
 /// page-allocator `Git`. `filters` are applied to the commits load so an active
 /// Commits filter is preserved. Borrows `root`/`environ`/filter strings.
@@ -1568,7 +1593,9 @@ pub fn loadScopesAsync(gpa: std.mem.Allocator, io: std.Io, environ: *std.process
             // starting or resetting a bisect would not update the UI until restart.
             d.bisecting = wgit.isBisecting();
             loaded.insert(.files);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.status)) {
         if (wgit.loadStatusSummary()) |s| {
@@ -1578,59 +1605,79 @@ pub fn loadScopesAsync(gpa: std.mem.Allocator, io: std.Io, environ: *std.process
             d.ahead = s.ahead;
             d.behind = s.behind;
             loaded.insert(.status);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.branches)) {
         if (wgit.loadBranches()) |b| {
             d.branches = b;
             loaded.insert(.branches);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.remotes)) {
         if (wgit.loadRemoteBranches()) |b| {
             d.remote_branches = b;
             loaded.insert(.remotes);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
         if (wgit.loadRemotes()) |r| {
             d.remotes = r;
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.tags)) {
         if (wgit.loadTags()) |t| {
             d.tags = t;
             loaded.insert(.tags);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.commits)) {
         if (wgit.loadHeadCommits(commit_limit)) |history| {
             d.commits = history.commits;
             d.commits_head = history.head;
             loaded.insert(.commits);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.reflog)) {
         if (wgit.loadReflog(commit_limit)) |c| {
             d.reflog = c;
             loaded.insert(.reflog);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.worktrees)) {
         if (wgit.loadWorktrees()) |w| {
             d.worktrees = w;
             loaded.insert(.worktrees);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.submodules)) {
         if (wgit.loadSubmodules()) |m| {
             d.submodules = m;
             loaded.insert(.submodules);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     if (scopes.contains(.stash)) {
         if (wgit.loadStash()) |st| {
             d.stash = st;
             loaded.insert(.stash);
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return .{ .scopes = loaded, .data = d };
+        }
     }
     return .{ .scopes = loaded, .data = d };
 }

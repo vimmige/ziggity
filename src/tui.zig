@@ -624,6 +624,7 @@ const PrGenRun = struct {
 };
 
 fn prGenWorker(pr: *PrGenRun) void {
+    defer pr.completions.post(.pr_gen_done);
     var wgit = git_mod.Git{
         .allocator = async_allocator,
         .io = pr.io,
@@ -632,9 +633,15 @@ fn prGenWorker(pr: *PrGenRun) void {
         .git_dir = @constCast(pr.git_dir),
     };
     defer wgit.clearCommandLog();
-    const log: []const u8 = wgit.refLog(pr.base, pr.target, 200) catch "";
+    const log: []const u8 = wgit.refLog(pr.base, pr.target, 200) catch |err| switch (err) {
+        error.Canceled => return,
+        else => "",
+    };
     defer if (log.len != 0) async_allocator.free(@constCast(log));
-    const diff: []const u8 = wgit.refDiff(pr.base, pr.target, pr.three_dot) catch "";
+    const diff: []const u8 = wgit.refDiff(pr.base, pr.target, pr.three_dot) catch |err| switch (err) {
+        error.Canceled => return,
+        else => "",
+    };
     defer if (diff.len != 0) async_allocator.free(@constCast(diff));
     const ctx = aiauthor_mod.DocContext{ .subject = pr.subject, .commit_log = log, .diff = diff };
     if (aiauthor_mod.generatePrDoc(async_allocator, &wgit, pr.command, ctx, &pr.command_output)) |doc| {
@@ -644,7 +651,6 @@ fn prGenWorker(pr: *PrGenRun) void {
     } else |_| {
         pr.failed = true;
     }
-    pr.completions.post(.pr_gen_done);
 }
 
 // The ticker always wakes at this fast cadence so the spinner animates smoothly
@@ -734,8 +740,9 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     var completions: WorkerCompletions = .{ .loop = &loop };
     var async_job: AsyncJob = undefined;
     var async_future: ?std.Io.Future(void) = null;
+    // Cancel still joins the worker, without waiting for a stalled command.
     defer if (async_future) |*f| {
-        f.await(io);
+        f.cancel(io);
         if (async_job.result) |*r| r.deinit(async_allocator) else |_| {}
         async_job.deinit();
     };
@@ -789,7 +796,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     var mutation_run: MutationRun = undefined;
     var mutation_future: ?std.Io.Future(void) = null;
     defer if (mutation_future) |*f| {
-        f.await(io);
+        f.cancel(io);
         if (mutation_run.result) |*r| r.deinit(async_allocator);
         if (mutation_run.checkout_head) |head| async_allocator.free(head);
         mutation_run.git.clearCommandLog();
@@ -802,20 +809,20 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
     var ai_title_run: AiGenRun = undefined;
     var ai_title_future: ?std.Io.Future(void) = null;
     defer if (ai_title_future) |*f| {
-        f.await(io);
+        f.cancel(io);
         ai_title_run.free();
     };
     var ai_desc_run: AiGenRun = undefined;
     var ai_desc_future: ?std.Io.Future(void) = null;
     defer if (ai_desc_future) |*f| {
-        f.await(io);
+        f.cancel(io);
         ai_desc_run.free();
     };
 
     var pr_gen_run: PrGenRun = undefined;
     var pr_gen_future: ?std.Io.Future(void) = null;
     defer if (pr_gen_future) |*f| {
-        f.await(io);
+        f.cancel(io);
         pr_gen_run.free();
     };
 
@@ -1034,6 +1041,7 @@ pub fn run(init: std.process.Init, app: *app_mod.App) !void {
                 },
             },
         }
+        if (!app.running) break;
 
         // Push any queued text to the system clipboard (OSC 52).
         if (app.clipboard_request) |text| {

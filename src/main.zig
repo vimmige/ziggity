@@ -1,6 +1,21 @@
 const std = @import("std");
 const ziggity = @import("ziggity");
 const build_options = @import("build_options");
+const vaxis = @import("vaxis");
+
+pub const panic = std.debug.FullPanic(terminalPanic);
+
+fn terminalPanic(message: []const u8, return_address: ?usize) noreturn {
+    vaxis.recover();
+    std.debug.defaultPanic(message, return_address);
+}
+
+pub const debug = struct {
+    pub fn handleSegfault(address: ?usize, name: []const u8, context: ?std.debug.CpuContextPtr) noreturn {
+        vaxis.recover();
+        std.debug.defaultHandleSegfault(address, name, context);
+    }
+};
 
 const help_text =
     \\ziggity — a terminal UI for Git

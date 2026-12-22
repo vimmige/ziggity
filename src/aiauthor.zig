@@ -9,6 +9,7 @@
 //! (which touches git) is pure and unit-tested.
 
 const std = @import("std");
+
 const git_mod = @import("git.zig");
 
 pub const Field = enum { title, description };
@@ -147,7 +148,7 @@ pub fn generate(allocator: std.mem.Allocator, git: *git_mod.Git, command: []cons
     };
 
     // Optional per-project / global commit-instructions file, scoped to this field.
-    const raw_instr = loadInstructions(allocator, git, "commit-instructions.md");
+    const raw_instr = try loadInstructions(allocator, git, "commit-instructions.md");
     defer if (raw_instr) |r| allocator.free(r);
     const instr = if (raw_instr) |r| try composeFieldInstructions(allocator, r, field) else try allocator.dupe(u8, "");
     defer allocator.free(instr);
@@ -225,12 +226,14 @@ fn configDir(allocator: std.mem.Allocator, environ: *std.process.Environ.Map) !?
 ///   1. <repo>/.ziggity/<filename>
 ///   2. <config dir>/<filename>   (see `configDir`)
 /// Returns owned bytes, or null when neither exists or is readable.
-pub fn loadInstructions(allocator: std.mem.Allocator, git: *git_mod.Git, filename: []const u8) ?[]u8 {
+pub fn loadInstructions(allocator: std.mem.Allocator, git: *git_mod.Git, filename: []const u8) !?[]u8 {
     if (std.fs.path.join(allocator, &.{ git.root, ".ziggity", filename })) |repo_path| {
         defer allocator.free(repo_path);
         if (std.Io.Dir.readFileAlloc(.cwd(), git.io, repo_path, allocator, .limited(max_instructions_bytes))) |bytes| {
             return bytes;
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return err;
+        }
     } else |_| {}
     if (configDir(allocator, git.environ) catch null) |dir| {
         defer allocator.free(dir);
@@ -238,7 +241,9 @@ pub fn loadInstructions(allocator: std.mem.Allocator, git: *git_mod.Git, filenam
             defer allocator.free(gpath);
             if (std.Io.Dir.readFileAlloc(.cwd(), git.io, gpath, allocator, .limited(max_instructions_bytes))) |bytes| {
                 return bytes;
-            } else |_| {}
+            } else |err| {
+                if (err == error.Canceled) return err;
+            }
         } else |_| {}
     }
     return null;
@@ -424,7 +429,7 @@ const max_commit_log_bytes: usize = 8 * 1024;
 /// route to the title vs the body). One AI call returns "title\n\n<body>", which
 /// is split. Runs off the UI thread. Caller owns both the document and raw output.
 pub fn generatePrDoc(allocator: std.mem.Allocator, git: *git_mod.Git, command: []const u8, ctx: DocContext, command_output: *?git_mod.ExecResult) !DocResult {
-    const raw_instr = loadInstructions(allocator, git, "pr-instructions.md");
+    const raw_instr = try loadInstructions(allocator, git, "pr-instructions.md");
     defer if (raw_instr) |r| allocator.free(r);
     const title_instr = if (raw_instr) |r| try composeFieldInstructions(allocator, r, .title) else try allocator.dupe(u8, "");
     defer allocator.free(title_instr);

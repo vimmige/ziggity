@@ -1,5 +1,7 @@
 const std = @import("std");
+const subprocess = @import("subprocess.zig");
 const builtin = @import("builtin");
+
 const model = @import("model.zig");
 
 pub const GitError = error{
@@ -225,7 +227,7 @@ pub fn runWithLockRetry(allocator: std.mem.Allocator, io: std.Io, options: std.p
     var attempt: usize = 1;
     var wait_ms: i64 = lock_retry_base_ms;
     while (true) : (attempt += 1) {
-        const result = try std.process.run(allocator, io, options);
+        const result = try subprocess.run(allocator, io, options);
         const failed = switch (result.term) {
             .exited => |code| code != 0,
             else => true,
@@ -239,9 +241,30 @@ pub fn runWithLockRetry(allocator: std.mem.Allocator, io: std.Io, options: std.p
         // exponential backoff (capped) so a slower competing write is waited out.
         allocator.free(result.stdout);
         allocator.free(result.stderr);
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(wait_ms), .awake) catch {};
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(wait_ms), .awake);
         wait_ms = @min(wait_ms * 2, lock_retry_cap_ms);
     }
+}
+
+test "cancelling the lock retry delay stops the command" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const CancelSleep = struct {
+        fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            return error.Canceled;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = CancelSleep.sleep;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    const result = runWithLockRetry(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "echo 'index.lock: File exists' >&2; exit 1" },
+    });
+    defer if (result) |r| {
+        std.testing.allocator.free(r.stdout);
+        std.testing.allocator.free(r.stderr);
+    } else |_| {};
+    try std.testing.expectError(error.Canceled, result);
 }
 
 pub const CommandLogEntry = struct {
@@ -289,7 +312,7 @@ pub const Git = struct {
         const head = try self.headHash();
         defer self.allocator.free(head);
         if (head.len == 0 or head.len > 64) return GitError.UnexpectedOutput;
-        const base = try self.output(&.{ "rev-parse", self.amendBaseRef() });
+        const base = try self.output(&.{ "rev-parse", try self.amendBaseRef() });
         defer self.allocator.free(base);
         const trimmed = std.mem.trim(u8, base, " \t\r\n");
         if (trimmed.len == 0 or trimmed.len > 64) return GitError.UnexpectedOutput;
@@ -598,7 +621,7 @@ pub const Git = struct {
         const result = (if (retry)
             runWithLockRetry(self.allocator, self.io, options)
         else
-            std.process.run(self.allocator, self.io, options)) catch |err| {
+            subprocess.run(self.allocator, self.io, options)) catch |err| {
             if (label) |name| {
                 const command = formatCommand(self.allocator, options.argv) catch &.{};
                 defer self.allocator.free(command);
@@ -944,7 +967,10 @@ pub const Git = struct {
     fn gitPathExists(self: *Git, rel: []const u8) bool {
         const path = self.gitDirPath(rel) catch return false;
         defer self.allocator.free(path);
-        std.Io.Dir.access(.cwd(), self.io, path, .{}) catch return false;
+        std.Io.Dir.access(.cwd(), self.io, path, .{}) catch |err| {
+            if (err == error.Canceled) self.io.recancel();
+            return false;
+        };
         return true;
     }
 
@@ -1036,10 +1062,15 @@ pub const Git = struct {
             if (self.upstreamTrack(status.current_branch)) |track| {
                 status.upstream = track.upstream;
                 status.upstream_gone = track.gone;
-            } else |_| {}
+            } else |err| {
+                if (err == error.Canceled) return err;
+            }
         }
         if (status.upstream != null and !status.upstream_gone) {
-            const counts = self.aheadBehind() catch null;
+            const counts = self.aheadBehind() catch |err| switch (err) {
+                error.Canceled => return err,
+                else => null,
+            };
             if (counts) |value| {
                 status.behind = value.behind;
                 status.ahead = value.ahead;
@@ -1107,7 +1138,8 @@ pub const Git = struct {
         };
         errdefer self.allocator.free(head);
         const commits = try self.loadCommits(historyHash(head), limit);
-        self.markPushStatus(commits);
+        errdefer model.deinitCommits(self.allocator, commits);
+        try self.markPushStatus(commits);
         return .{ .head = head, .commits = commits };
     }
 
@@ -1219,7 +1251,9 @@ pub const Git = struct {
                     self.allocator.free(recency);
                 }
                 applyRecencyOrder(list, recency);
-            } else |_| {}
+            } else |err| {
+                if (err == error.Canceled) return err;
+            }
         }
         // The current branch is always listed first.
         moveCurrentBranchToFront(list);
@@ -1274,6 +1308,10 @@ pub const Git = struct {
         defer result.deinit(self.allocator);
         if (!result.ok()) return self.allocator.alloc(model.Tag, 0);
         const tags = try parseTags(self.allocator, result.stdout);
+        errdefer {
+            for (tags) |*tag| tag.deinit(self.allocator);
+            self.allocator.free(tags);
+        }
         if (tags.len == 0) return tags;
         // Git selects the current branch's remote, or origin without one.
         const remote = runWithLockRetry(self.allocator, self.io, .{
@@ -1283,7 +1321,10 @@ pub const Git = struct {
             .stdout_limit = .limited(16 * 1024 * 1024),
             .stderr_limit = .limited(4 * 1024 * 1024),
             .timeout = .{ .deadline = .fromNow(self.io, .{ .raw = .fromSeconds(3), .clock = .awake }) },
-        }) catch return tags;
+        }) catch |err| {
+            if (err == error.Canceled) return err;
+            return tags;
+        };
         defer self.allocator.free(remote.stdout);
         defer self.allocator.free(remote.stderr);
         if (remote.term != .exited or remote.term.exited != 0) return tags;
@@ -1517,7 +1558,8 @@ pub const Git = struct {
             defer res.deinit(self.allocator);
             if (!res.ok()) return self.allocator.dupe(u8, "");
             return self.allocator.dupe(u8, res.stdout);
-        } else |_| {
+        } else |err| {
+            if (err == error.Canceled) return err;
             return self.stagedDiffStat();
         }
     }
@@ -1526,8 +1568,10 @@ pub const Git = struct {
     /// totals). Small even for a commit that stages thousands of files, so AI
     /// generation still has useful context when the full diff is too big to read.
     fn stagedDiffStat(self: *Git) ![]u8 {
-        var res = self.exec(&.{ "diff", "--cached", "--no-color", "--stat", "--stat-count=1024" }) catch
+        var res = self.exec(&.{ "diff", "--cached", "--no-color", "--stat", "--stat-count=1024" }) catch |err| {
+            if (err == error.Canceled) return err;
             return self.allocator.dupe(u8, "");
+        };
         defer res.deinit(self.allocator);
         if (!res.ok()) return self.allocator.dupe(u8, "");
         return self.allocator.dupe(u8, res.stdout);
@@ -1542,8 +1586,12 @@ pub const Git = struct {
             defer res.deinit(self.allocator);
             if (!res.ok()) return self.allocator.dupe(u8, "");
             return self.allocator.dupe(u8, res.stdout);
-        } else |_| {
-            var res = self.exec(stat_args) catch return self.allocator.dupe(u8, "");
+        } else |err| {
+            if (err == error.Canceled) return err;
+            var res = self.exec(stat_args) catch |fallback_err| {
+                if (fallback_err == error.Canceled) return fallback_err;
+                return self.allocator.dupe(u8, "");
+            };
             defer res.deinit(self.allocator);
             if (!res.ok()) return self.allocator.dupe(u8, "");
             return self.allocator.dupe(u8, res.stdout);
@@ -1570,7 +1618,7 @@ pub const Git = struct {
     /// parent, so it covers HEAD's own changes plus whatever is currently staged.
     /// Bounded like `stagedDiff`. Owned; empty on failure.
     pub fn amendDiff(self: *Git) ![]u8 {
-        const base = self.amendBaseRef();
+        const base = try self.amendBaseRef();
         return self.diffWithFallback(
             &.{ "diff", "--cached", "--no-color", "--no-ext-diff", base },
             &.{ "diff", "--cached", "--no-color", "--stat", "--stat-count=1024", base },
@@ -1580,12 +1628,15 @@ pub const Git = struct {
     /// The file names an amend of HEAD would touch (newline-separated). Owned;
     /// empty on failure.
     pub fn amendFileNames(self: *Git) ![]u8 {
-        return self.nameOnly(&.{ "diff", "--cached", "--name-only", self.amendBaseRef() });
+        return self.nameOnly(&.{ "diff", "--cached", "--name-only", try self.amendBaseRef() });
     }
 
     /// Run a `--name-only` command and return its stdout. Owned; empty on failure.
     fn nameOnly(self: *Git, args: []const []const u8) ![]u8 {
-        var res = self.exec(args) catch return self.allocator.dupe(u8, "");
+        var res = self.exec(args) catch |err| {
+            if (err == error.Canceled) return err;
+            return self.allocator.dupe(u8, "");
+        };
         defer res.deinit(self.allocator);
         if (!res.ok()) return self.allocator.dupe(u8, "");
         return self.allocator.dupe(u8, res.stdout);
@@ -1598,12 +1649,14 @@ pub const Git = struct {
     /// What the index is diffed against for an amend: HEAD's parent normally, or
     /// the empty tree when HEAD is the root commit (so a root-commit amend still
     /// yields its full patch instead of nothing).
-    fn amendBaseRef(self: *Git) []const u8 {
+    fn amendBaseRef(self: *Git) ![]const u8 {
         if (self.exec(&.{ "rev-parse", "--verify", "--quiet", "HEAD^" })) |ok_res| {
             var res = ok_res;
             defer res.deinit(self.allocator);
             if (res.ok()) return "HEAD^";
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return err;
+        }
         return empty_tree_sha1;
     }
 
@@ -1633,8 +1686,10 @@ pub const Git = struct {
         const narg = std.fmt.bufPrint(&nbuf, "-{d}", .{limit}) catch "-200";
         const range = try std.fmt.allocPrint(self.allocator, "{s}..{s}", .{ base, target });
         defer self.allocator.free(range);
-        var res = self.exec(&.{ "log", narg, "--no-color", "--format=- %s%n%b", range }) catch
+        var res = self.exec(&.{ "log", narg, "--no-color", "--format=- %s%n%b", range }) catch |err| {
+            if (err == error.Canceled) return err;
             return self.allocator.dupe(u8, "");
+        };
         defer res.deinit(self.allocator);
         if (!res.ok()) return self.allocator.dupe(u8, "");
         return self.allocator.dupe(u8, res.stdout);
@@ -1677,7 +1732,10 @@ pub const Git = struct {
     pub fn recentSubjects(self: *Git, n: usize) ![]u8 {
         const narg = std.fmt.allocPrint(self.allocator, "-{d}", .{n}) catch return self.allocator.dupe(u8, "");
         defer self.allocator.free(narg);
-        var res = self.exec(&.{ "log", narg, "--no-merges", "--format=%s" }) catch return self.allocator.dupe(u8, "");
+        var res = self.exec(&.{ "log", narg, "--no-merges", "--format=%s" }) catch |err| {
+            if (err == error.Canceled) return err;
+            return self.allocator.dupe(u8, "");
+        };
         defer res.deinit(self.allocator);
         if (!res.ok()) return self.allocator.dupe(u8, "");
         return self.allocator.dupe(u8, res.stdout);
@@ -1707,13 +1765,14 @@ pub const Git = struct {
         try full.appendSlice(self.allocator, " | ");
         try full.appendSlice(self.allocator, command);
 
-        const result = std.process.run(self.allocator, self.io, .{
+        const result = subprocess.run(self.allocator, self.io, .{
             .argv = &.{ "sh", "-c", full.items },
             .cwd = .{ .path = self.root },
             .environ_map = self.environ,
             .stdout_limit = if (keep_output) .unlimited else .limited(1024 * 1024),
             .stderr_limit = if (keep_output) .unlimited else .limited(256 * 1024),
         }) catch |err| {
+            if (err == error.Canceled) return err;
             if (!keep_output) return err;
             return .{ .stdout = &.{}, .stderr = try self.allocator.dupe(u8, @errorName(err)), .term = .{ .unknown = 0 } };
         };
@@ -1768,8 +1827,9 @@ pub const Git = struct {
         defer result.deinit(self.allocator);
         if (!result.ok()) return self.allocator.alloc(model.Commit, 0);
         const commits = try parseCommits(self.allocator, result.stdout);
+        errdefer model.deinitCommits(self.allocator, commits);
         // Colour each commit by push state in the main (HEAD) view.
-        if (std.mem.eql(u8, ref_name, "HEAD")) self.markPushStatus(commits);
+        if (std.mem.eql(u8, ref_name, "HEAD")) try self.markPushStatus(commits);
         return commits;
     }
 
@@ -1777,8 +1837,11 @@ pub const Git = struct {
     /// `pushed`, so the Commits panel can colour the hash (red vs the usual
     /// yellow). Best-effort: with no upstream (`rev-list` fails) statuses are
     /// left `.none` and the default hash colour is used.
-    fn markPushStatus(self: *Git, commits: []model.Commit) void {
-        var res = self.exec(&.{ "rev-list", "@{upstream}..HEAD" }) catch return;
+    fn markPushStatus(self: *Git, commits: []model.Commit) !void {
+        var res = self.exec(&.{ "rev-list", "@{upstream}..HEAD" }) catch |err| {
+            if (err == error.Canceled) return err;
+            return;
+        };
         defer res.deinit(self.allocator);
         if (!res.ok()) return;
 
