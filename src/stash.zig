@@ -32,7 +32,7 @@ pub fn applySelectedStash(self: *App) !void {
         try self.setMessage("no stash entry selected", .{});
         return;
     };
-    return self.requestMutation(.{ .stash_apply = entry.index }, .{ .gerund = "applying stash", .command = "git stash apply", .refresh = App.Refresh.stash }, "applied {s}", .{entry.selector});
+    return self.requestMutation(.{ .stash_apply = entry.hash }, .{ .gerund = "applying stash", .command = "git stash apply", .refresh = App.Refresh.stash }, "applied {s}", .{entry.selector});
 }
 
 pub fn popSelectedStash(self: *App) !void {
@@ -40,7 +40,7 @@ pub fn popSelectedStash(self: *App) !void {
         try self.setMessage("no stash entry selected", .{});
         return;
     };
-    return self.requestMutation(.{ .stash_pop = entry.index }, .{ .gerund = "popping stash", .command = "git stash pop", .refresh = App.Refresh.stash }, "popped {s}", .{entry.selector});
+    return self.requestMutation(.{ .stash_pop = .{ .index = entry.index, .hash = entry.hash } }, .{ .gerund = "popping stash", .command = "git stash pop", .refresh = App.Refresh.stash }, "popped {s}", .{entry.selector});
 }
 
 /// Write the selected stash's diff to `stash-<index>.patch` in the repo root,
@@ -82,16 +82,11 @@ pub fn createPatchFromSelectedStash(self: *App) !void {
 pub fn dropSelectedStash(self: *App) !void {
     if (self.rangeActive() and self.focus == .stash) {
         if (self.rangeBounds()) |bnd| {
-            var indices: std.ArrayList(usize) = .empty;
-            defer indices.deinit(self.allocator);
-            var i = bnd.lo;
-            while (i <= bnd.hi and i < self.data.stash.len) : (i += 1) {
-                try indices.append(self.allocator, self.data.stash[i].index);
-            }
-            if (indices.items.len > 0) {
-                const n = indices.items.len;
+            const end = @min(bnd.hi + 1, self.data.stash.len);
+            if (bnd.lo < end) {
+                const entries = self.data.stash[bnd.lo..end];
                 self.clearRange();
-                return self.requestMutation(.{ .stash_drop_many = indices.items }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {d} stash entries", .{n});
+                return self.requestMutation(.{ .stash_drop = entries }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {d} stash entries", .{entries.len});
             }
         }
     }
@@ -99,5 +94,5 @@ pub fn dropSelectedStash(self: *App) !void {
         try self.setMessage("no stash entry selected", .{});
         return;
     };
-    return self.requestMutation(.{ .stash_drop = entry.index }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {s}", .{entry.selector});
+    return self.requestMutation(.{ .stash_drop = &.{entry} }, .{ .gerund = "dropping stash", .command = "git stash drop", .refresh = App.Refresh.stash }, "dropped {s}", .{entry.selector});
 }

@@ -1680,10 +1680,9 @@ pub const Mutation = union(enum) {
     stash_unstaged: ?[]const u8,
     stash_file: struct { path: []const u8, message: ?[]const u8 },
     stash_keep: ?[]const u8,
-    stash_apply: usize,
-    stash_pop: usize,
-    stash_drop: usize,
-    stash_drop_many: []const usize,
+    stash_apply: []const u8,
+    stash_pop: struct { index: usize, hash: []const u8 },
+    stash_drop: []const model.StashEntry,
     rename_stash: struct { index: usize, hash: []const u8, message: []const u8 },
     undo: git_mod.Git.UndoFingerprint,
     merge: []const u8,
@@ -1777,10 +1776,9 @@ pub const Mutation = union(enum) {
                 .stderr = try gpa.alloc(u8, 0),
                 .term = .{ .exited = 0 },
             },
-            .stash_apply => |idx| wgit.stashApply(idx),
-            .stash_pop => |idx| wgit.stashPop(idx),
-            .stash_drop => |idx| wgit.stashDrop(idx),
-            .stash_drop_many => |indices| wgit.stashDropMany(indices),
+            .stash_apply => |hash| wgit.exec(&.{ "stash", "apply", hash }),
+            .stash_pop => |x| wgit.stashAction("pop", x.index, x.hash),
+            .stash_drop => |entries| wgit.stashDropMany(entries),
             .rename_stash => |x| wgit.renameStash(x.index, x.hash, x.message),
             .undo => |expected| wgit.undoLastOperation(expected),
             .merge => |b| wgit.mergeBranch(b),
@@ -1852,10 +1850,9 @@ pub const Mutation = union(enum) {
             .stash_unstaged => |m| .{ .stash_unstaged = try dupeOptStr(gpa, m) },
             .stash_file => |x| .{ .stash_file = .{ .path = try gpa.dupe(u8, x.path), .message = try dupeOptStr(gpa, x.message) } },
             .stash_keep => |m| .{ .stash_keep = try dupeOptStr(gpa, m) },
-            .stash_apply => |idx| .{ .stash_apply = idx },
-            .stash_pop => |idx| .{ .stash_pop = idx },
-            .stash_drop => |idx| .{ .stash_drop = idx },
-            .stash_drop_many => |indices| .{ .stash_drop_many = try gpa.dupe(usize, indices) },
+            .stash_apply => |hash| .{ .stash_apply = try gpa.dupe(u8, hash) },
+            .stash_pop => |x| .{ .stash_pop = .{ .index = x.index, .hash = try gpa.dupe(u8, x.hash) } },
+            .stash_drop => |entries| .{ .stash_drop = try model.dupeStashes(gpa, entries) },
             .rename_stash => |x| .{ .rename_stash = .{ .index = x.index, .hash = try gpa.dupe(u8, x.hash), .message = try gpa.dupe(u8, x.message) } },
             .undo => |expected| .{ .undo = expected },
             .merge => |b| .{ .merge = try gpa.dupe(u8, b) },
@@ -1924,7 +1921,12 @@ pub const Mutation = union(enum) {
                 gpa.free(x.path);
                 freeOptStr(gpa, x.message);
             },
-            .stash_drop_many => |indices| gpa.free(indices),
+            .stash_apply => |hash| gpa.free(hash),
+            .stash_pop => |x| gpa.free(x.hash),
+            .stash_drop => |entries| {
+                for (@constCast(entries)) |*entry| entry.deinit(gpa);
+                gpa.free(entries);
+            },
             .rename_stash => |x| {
                 gpa.free(x.hash);
                 gpa.free(x.message);
@@ -1988,7 +1990,7 @@ pub const Mutation = union(enum) {
                 freeStrList(gpa, b.add);
                 freeStrList(gpa, b.reset);
             },
-            .amend, .undo, .fast_forward_current, .bisect_skip, .bisect_reset, .amend_continue_rebase, .submodule_bulk, .stash_apply, .stash_pop, .stash_drop => {},
+            .amend, .undo, .fast_forward_current, .bisect_skip, .bisect_reset, .amend_continue_rebase, .submodule_bulk => {},
         }
     }
 
@@ -4721,7 +4723,7 @@ pub const App = struct {
         self.data = gpa_data;
         self.refresh_generation +%= 1;
         self.preview_cache.clearAll(self.allocator);
-        self.applyFileSort();
+        self.onFilesReloaded();
         self.rebuildInlineGraph(); // the whole commit list was replaced
         self.restoreSelections(sel_keys);
         self.clampSelections();
@@ -4776,7 +4778,7 @@ pub const App = struct {
         errdefer model.deinitFileStatuses(self.allocator, files);
         self.data.replaceFiles(self.allocator, files);
         files = &.{};
-        self.applyFileSort();
+        self.onFilesReloaded();
         self.data.state = self.git.detectState();
         // This file list is newer than any in-flight background snapshot.
         self.refresh_generation +%= 1;
@@ -4894,7 +4896,7 @@ pub const App = struct {
         if (s.contains(.files)) {
             if (model.dupeFiles(a, src.files)) |f| {
                 self.data.replaceFiles(a, f);
-                self.applyFileSort();
+                self.onFilesReloaded();
                 self.data.state = src.state;
                 self.data.bisecting = src.bisecting;
             } else |_| {}
@@ -5124,7 +5126,7 @@ pub const App = struct {
         status = .{};
         self.data.replaceFiles(self.allocator, files);
         files = &.{};
-        self.applyFileSort();
+        self.onFilesReloaded();
         self.data.state = snap.state;
         self.data.bisecting = snap.bisecting;
         // Only working-tree file diffs can have changed; commit/branch/stash
@@ -14272,7 +14274,14 @@ pub const App = struct {
     /// name-sorted from `parseStatus` (the stable default), so this only does work
     /// when `status` grouping is chosen. Call after any `data.files` update and
     /// before restoring the file selection, so the cursor index tracks the order.
-    fn applyFileSort(self: *App) void {
+    fn onFilesReloaded(self: *App) void {
+        // A pending refresh can move the selection under an open discard menu.
+        if (self.active_menu) |menu| {
+            switch (menu.items[menu.index].action) {
+                .discard_file_all, .discard_file_unstaged => self.closeMenu(),
+                else => {},
+            }
+        }
         if (self.config.file_sort_order == .status)
             model.sortFiles(self.data.files, .status);
     }
@@ -18980,7 +18989,7 @@ test "file selection restoration follows rename stage/unstage transitions" {
         const sel_status = app.selectedFile().?.short_status;
 
         app.data.replaceFiles(allocator, try git_mod.parseStatus(allocator, c.after));
-        app.applyFileSort();
+        app.onFilesReloaded();
         app.restoreFileSelection(sel, prev, sel_status);
 
         const restored = app.data.files[app.fileIndex().*];
@@ -19464,7 +19473,7 @@ test "stash panel apply pop and drop queue off-thread mutations" {
     try std.testing.expectEqualStrings("applying stash", app.mutation_gerund);
     try std.testing.expect(app.mutation_refresh.contains(.stash));
     switch (app.mutation_requested.?) {
-        .stash_apply => |idx| try std.testing.expectEqual(@as(usize, 1), idx),
+        .stash_apply => |hash| try std.testing.expectEqualStrings("1111", hash),
         else => try std.testing.expect(false),
     }
     app.mutation_requested.?.deinit(page_alloc);
@@ -19476,7 +19485,7 @@ test "stash panel apply pop and drop queue off-thread mutations" {
     try std.testing.expect(app.foregroundBusy());
     try std.testing.expectEqualStrings("popping stash", app.mutation_gerund);
     switch (app.mutation_requested.?) {
-        .stash_pop => |idx| try std.testing.expectEqual(@as(usize, 1), idx),
+        .stash_pop => |x| try std.testing.expectEqualStrings("1111", x.hash),
         else => try std.testing.expect(false),
     }
     app.mutation_requested.?.deinit(page_alloc);
@@ -19491,10 +19500,10 @@ test "stash panel apply pop and drop queue off-thread mutations" {
     try std.testing.expect(app.foregroundBusy());
     try std.testing.expect(!app.rangeActive());
     switch (app.mutation_requested.?) {
-        .stash_drop_many => |indices| {
-            try std.testing.expectEqual(@as(usize, 2), indices.len);
-            try std.testing.expectEqual(@as(usize, 0), indices[0]);
-            try std.testing.expectEqual(@as(usize, 1), indices[1]);
+        .stash_drop => |entries| {
+            try std.testing.expectEqual(@as(usize, 2), entries.len);
+            try std.testing.expectEqualStrings("0000", entries[0].hash);
+            try std.testing.expectEqualStrings("1111", entries[1].hash);
         },
         else => try std.testing.expect(false),
     }
@@ -19751,8 +19760,14 @@ test "stashUnstaged stashes only the unstaged change, keeping staged (issue #30)
     try std.testing.expect(std.mem.indexOf(u8, show.stdout, "c UNSTAGED") != null);
     try std.testing.expect(std.mem.indexOf(u8, show.stdout, "a STAGED") == null);
 
-    // Only a staged change remains now: "unstaged only" has nothing to stash and
-    // must leave the staged change (and the existing stash) untouched.
+    try std.testing.expect(try git.stashUnstaged("nothing") == null);
+    // A dirty submodule cannot produce a second stash. Keep the existing one.
+    try testRunSetup(a, tio, &env, dir_path,
+        \\set -e
+        \\git -c protocol.file.allow=always submodule add -q "$PWD" sub
+        \\git commit -qm submodule -- .gitmodules sub
+        \\echo dirty >> sub/f.txt
+    );
     if (try git.stashUnstaged("nothing")) |r| {
         var rr = r;
         rr.deinit(a);
@@ -21317,6 +21332,9 @@ test "discard menu offers the unstaged option only when a file has both" {
     // The menu names the target file and carries the destructive warning.
     try std.testing.expectEqualStrings("src/main.zig", app.active_menu.?.subtitle.?);
     try std.testing.expect(app.active_menu.?.warn);
+    app.onFilesReloaded();
+    try std.testing.expect(app.active_menu == null);
+    try std.testing.expectEqual(Mode.normal, app.mode);
 
     var unstaged_only = [_]model.FileStatus{.{
         .path = @constCast("src/main.zig"),

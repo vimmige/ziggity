@@ -24,23 +24,15 @@ pub const Conflict = struct {
 /// region and all markers. `ours`/`theirs` keep just that one side.
 pub const Choice = enum { ours, theirs, both_ours_first, both_theirs_first };
 
-fn isStart(l: []const u8) bool {
-    return std.mem.startsWith(u8, l, "<<<<<<<");
-}
-fn isAncestor(l: []const u8) bool {
-    return std.mem.startsWith(u8, l, "|||||||");
-}
-fn isTarget(l: []const u8) bool {
-    return std.mem.startsWith(u8, l, "=======");
-}
-fn isEnd(l: []const u8) bool {
-    return std.mem.startsWith(u8, l, ">>>>>>>");
+fn markerWidth(line: []const u8, char: u8) usize {
+    var n: usize = 0;
+    while (n < line.len and line[n] == char) n += 1;
+    if (n < 7 or (n < line.len and (char == '=' or line[n] != ' '))) return 0;
+    return n;
 }
 
-/// True for any of the four conflict marker lines — used by the renderer to
-/// colour them.
-pub fn isMarkerLine(l: []const u8) bool {
-    return isStart(l) or isAncestor(l) or isTarget(l) or isEnd(l);
+pub fn isMarkerLine(line: []const u8) bool {
+    return line.len > 0 and std.mem.indexOfScalar(u8, "<|=>", line[0]) != null and markerWidth(line, line[0]) != 0;
 }
 
 /// Byte range [start, end) of each line — `end` is *after* the trailing `\n`,
@@ -79,7 +71,8 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) ![]Conflict {
 
     var i: usize = 0;
     while (i < ranges.len) : (i += 1) {
-        if (!isStart(lineText(content, ranges[i]))) continue;
+        const width = markerWidth(lineText(content, ranges[i]), '<');
+        if (width == 0) continue;
         const start = i;
         var ancestor: ?usize = null;
         var target: ?usize = null;
@@ -87,12 +80,14 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) ![]Conflict {
         var j = start + 1;
         while (j < ranges.len) : (j += 1) {
             const t = lineText(content, ranges[j]);
-            if (isStart(t)) break; // another start before we closed — malformed
-            if (target == null and ancestor == null and isAncestor(t)) {
+            if (markerWidth(t, '<') == width) break; // another start before we closed — malformed
+            if (markerWidth(t, '|') == width) {
+                if (ancestor != null or target != null) return error.AmbiguousConflict;
                 ancestor = j;
-            } else if (target == null and isTarget(t)) {
+            } else if (markerWidth(t, '=') == width) {
+                if (target != null) return error.AmbiguousConflict;
                 target = j;
-            } else if (target != null and isEnd(t)) {
+            } else if (target != null and markerWidth(t, '>') == width) {
                 end = j;
                 break;
             }
@@ -416,4 +411,14 @@ test "parse ignores content without markers" {
     const c = try parse(testing.allocator, "just\nplain\ntext\n");
     defer testing.allocator.free(c);
     try testing.expectEqual(@as(usize, 0), c.len);
+}
+
+test "conflict separators match the opening width and must be unique" {
+    const src = "<<<<<<< HEAD\nHeading\n=========\nkeep this\n=======\nother\n>>>>>>> other\n";
+    const blocks = try parse(testing.allocator, src);
+    defer testing.allocator.free(blocks);
+    const ours = try resolveContent(testing.allocator, src, blocks[0], .ours);
+    defer testing.allocator.free(ours);
+    try testing.expectEqualStrings("Heading\n=========\nkeep this\n", ours);
+    try testing.expectError(error.AmbiguousConflict, parse(testing.allocator, "<<<<<<< HEAD\n=======\n=======\n>>>>>>> other\n"));
 }

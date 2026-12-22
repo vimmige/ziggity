@@ -426,6 +426,7 @@ pub const Git = struct {
     /// kept out of the command log so the auto-refresh does not flood it.
     fn isReadOnly(args: []const []const u8) bool {
         if (args.len == 0) return true;
+        if (args.len > 1 and std.mem.eql(u8, args[0], "reflog") and std.mem.eql(u8, args[1], "write")) return false;
         const reads = [_][]const u8{ "status", "diff", "diff-tree", "log", "show", "rev-parse", "rev-list", "for-each-ref", "ls-files", "reflog", "cat-file", "blame", "show-ref", "symbolic-ref", "merge-base", "commit-graph", "var" };
         for (reads) |r| if (std.mem.eql(u8, args[0], r)) return true;
         if (args.len >= 2) {
@@ -2514,7 +2515,7 @@ pub const Git = struct {
         };
     }
 
-    fn undoRefused(self: *Git, message: []const u8) !ExecResult {
+    fn refused(self: *Git, message: []const u8) !ExecResult {
         return .{ .stdout = &.{}, .stderr = try self.allocator.dupe(u8, message), .term = .{ .exited = 1 } };
     }
 
@@ -2541,26 +2542,26 @@ pub const Git = struct {
 
     /// Undo only the operation approved in the dialog.
     pub fn undoLastOperation(self: *Git, expected: UndoFingerprint) !ExecResult {
-        const event = self.reflogUndo() catch return self.undoRefused("could not verify the reflog. Open undo again");
-        const pending = event orelse return self.undoRefused("reflog changed. Open undo again");
+        const event = self.reflogUndo() catch return self.refused("could not verify the reflog. Open undo again");
+        const pending = event orelse return self.refused("reflog changed. Open undo again");
         defer self.allocator.free(pending.raw);
-        if (!std.mem.eql(u8, &expected, &pending.fingerprint)) return self.undoRefused("HEAD or reflog changed. Open undo again");
-        if (std.mem.startsWith(u8, pending.subject, "checkout:")) return self.undoRefused("undo cannot switch branches. Use checkout");
+        if (!std.mem.eql(u8, &expected, &pending.fingerprint)) return self.refused("HEAD or reflog changed. Open undo again");
+        if (std.mem.startsWith(u8, pending.subject, "checkout:")) return self.refused("undo cannot switch branches. Use checkout");
         if (self.detectState() != .clean or self.gitPathExists("REVERT_HEAD") or self.gitPathExists("sequencer") or self.isBisecting())
-            return self.undoRefused("finish the in-progress operation before undo");
+            return self.refused("finish the in-progress operation before undo");
 
         const keep_changes = undoKeepsChanges(pending.subject);
         if (!keep_changes and try self.undoOverwritesUntracked(pending))
-            return self.undoRefused("undo would overwrite an untracked or ignored file. Move it first");
+            return self.refused("undo would overwrite an untracked or ignored file. Move it first");
 
         const tracked = try self.output(&.{ "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none" });
         defer self.allocator.free(tracked);
-        if (tracked.len != 0) return self.undoRefused("commit or stash tracked changes before undo");
+        if (tracked.len != 0) return self.refused("commit or stash tracked changes before undo");
 
-        const current = (self.reflogUndo() catch return self.undoRefused("could not verify the reflog. Open undo again")) orelse
-            return self.undoRefused("reflog changed. Open undo again");
+        const current = (self.reflogUndo() catch return self.refused("could not verify the reflog. Open undo again")) orelse
+            return self.refused("reflog changed. Open undo again");
         defer self.allocator.free(current.raw);
-        if (!std.mem.eql(u8, &expected, &current.fingerprint)) return self.undoRefused("HEAD or reflog changed. Open undo again");
+        if (!std.mem.eql(u8, &expected, &current.fingerprint)) return self.refused("HEAD or reflog changed. Open undo again");
 
         // A retry after a lock failure would use an old safety check.
         return self.execWithRetry(&.{ "reset", if (keep_changes) "--soft" else "--keep", "--no-recurse-submodules", pending.target, "--" }, false, "Undo");
@@ -2611,49 +2612,48 @@ pub const Git = struct {
     /// The stash's changes as a plain (uncoloured) patch, including untracked
     /// files, suitable for writing to a `.patch` file and `git apply`ing.
     pub fn stashShowPatch(self: *Git, selector: []const u8) !ExecResult {
-        return self.exec(&.{ "stash", "show", "-p", "-u", "--no-ext-diff", selector });
+        return self.exec(&.{ "stash", "show", "-p", "-u", "--binary", "--no-ext-diff", selector });
     }
 
-    pub fn stashApply(self: *Git, index: usize) !ExecResult {
-        const selector = try std.fmt.allocPrint(self.allocator, "stash@{{{d}}}", .{index});
-        defer self.allocator.free(selector);
-        return self.exec(&.{ "stash", "apply", selector });
+    fn stashMatches(self: *Git, selector: []const u8, hash: []const u8) !bool {
+        var current = try self.exec(&.{ "rev-parse", "--verify", selector });
+        defer current.deinit(self.allocator);
+        return current.ok() and std.mem.eql(u8, std.mem.trimEnd(u8, current.stdout, "\r\n"), hash);
     }
 
-    pub fn stashPop(self: *Git, index: usize) !ExecResult {
-        const selector = try std.fmt.allocPrint(self.allocator, "stash@{{{d}}}", .{index});
-        defer self.allocator.free(selector);
-        return self.exec(&.{ "stash", "pop", selector });
+    pub fn stashAction(self: *Git, action: []const u8, index: usize, hash: []const u8) !ExecResult {
+        var buf: [32]u8 = undefined;
+        const selector = try std.fmt.bufPrint(&buf, "stash@{{{d}}}", .{index});
+        if (!try self.stashMatches(selector, hash)) return self.refused("Stash changed. Refresh and try again.");
+        return self.exec(&.{ "stash", action, selector });
     }
 
-    pub fn stashDrop(self: *Git, index: usize) !ExecResult {
-        const selector = try std.fmt.allocPrint(self.allocator, "stash@{{{d}}}", .{index});
-        defer self.allocator.free(selector);
-        return self.exec(&.{ "stash", "drop", selector });
-    }
-
-    /// Drop several stash entries. Entries are dropped highest-index-first so the
-    /// lower indices stay valid as the list shifts.
-    pub fn stashDropMany(self: *Git, indices: []const usize) !ExecResult {
-        const sorted = try self.allocator.dupe(usize, indices);
-        defer self.allocator.free(sorted);
-        std.mem.sort(usize, sorted, {}, std.sort.desc(usize));
+    /// Drop the selected range from the bottom so earlier positions stay valid.
+    pub fn stashDropMany(self: *Git, entries: []const model.StashEntry) !ExecResult {
         var batch: ExecBatch = .{};
         defer batch.deinit(self.allocator);
-        for (sorted) |idx| {
-            if (batch.add(self.allocator, try self.stashDrop(idx))) |failure| return failure;
+        var it = std.mem.reverseIterator(entries);
+        while (it.next()) |entry| {
+            if (batch.add(self.allocator, try self.stashAction("drop", entry.index, entry.hash))) |failure| return failure;
         }
         return batch.finish(self.allocator, try self.successResult());
     }
 
-    /// Rename a stash: drop the entry and re-store its commit `hash` under the new
-    /// `message` (git has no in-place rename). The renamed stash returns to the
-    /// top of the list.
     pub fn renameStash(self: *Git, index: usize, hash: []const u8, message: []const u8) !ExecResult {
+        var buf: [32]u8 = undefined;
+        const selector = try std.fmt.bufPrint(&buf, "stash@{{{d}}}", .{index});
+        if (!try self.stashMatches(selector, hash)) return self.refused("Stash changed. Refresh and try again.");
+
         var batch: ExecBatch = .{};
         defer batch.deinit(self.allocator);
-        if (batch.add(self.allocator, try self.stashDrop(index))) |failure| return failure;
-        return batch.finish(self.allocator, try self.exec(&.{ "stash", "store", "-m", message, hash }));
+        // Git skips a stash store when refs/stash already points at this hash.
+        const args: []const []const u8 = if (try self.stashMatches("refs/stash", hash))
+            &.{ "reflog", "write", "--", "refs/stash", hash, hash, message }
+        else
+            &.{ "stash", "store", "-m", message, hash };
+        if (try self.runStep(&batch, args)) |failure| return failure;
+        if (!try self.stashMatches("refs/stash", hash)) return self.refused("Stash changed. Refresh and try again.");
+        return batch.finish(self.allocator, try self.stashAction("drop", index + 1, hash));
     }
 
     // The stash-create commands take an optional message. A null (or empty)
@@ -2722,21 +2722,18 @@ pub const Git = struct {
     /// clean tree. The removal is transient — the tree ends unchanged — but the
     /// two steps aren't atomic.
     pub fn stashKeeping(self: *Git, message: ?[]const u8) !?ExecResult {
-        const before = try self.stashTop();
-        defer self.allocator.free(before);
+        // Repeating the same stash within one second can produce the same hash.
+        const changes = try self.output(&.{ "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all" });
+        defer self.allocator.free(changes);
+        if (changes.len == 0) return null;
 
         var batch: ExecBatch = .{};
         defer batch.deinit(self.allocator);
-        const pushed = if (message) |m|
-            try self.exec(&.{ "stash", "push", "--include-untracked", "-m", m })
-        else
-            try self.exec(&.{ "stash", "push", "--include-untracked" });
-        if (batch.add(self.allocator, pushed)) |failure| return failure;
+        if (batch.add(self.allocator, try self.stashIncludingUntracked(message))) |failure| return failure;
 
-        // A clean tree pushes nothing, so the stash ref is unchanged.
-        const after = try self.stashTop();
-        defer self.allocator.free(after);
-        if (std.mem.eql(u8, before, after)) return null;
+        const ref = try self.output(&.{ "rev-parse", "--verify", "refs/stash" });
+        defer self.allocator.free(ref);
+        const after = std.mem.trimEnd(u8, ref, "\r\n");
 
         // Restore the working tree + index from the stash we just made (keeping
         // it). Apply the exact hash we just created rather than implicit
@@ -2757,10 +2754,10 @@ pub const Git = struct {
     /// null when there is nothing unstaged to stash (like `stashKeeping`).
     /// Caller owns the returned result.
     pub fn stashUnstaged(self: *Git, message: ?[]const u8) !?ExecResult {
-        // Nothing unstaged (tracked) → nothing to do (`--quiet` exits non-zero
-        // only when there is a diff).
+        // A dirty submodule shows up in diff but creates no superproject stash.
         {
-            var d = try self.exec(&.{ "diff", "--quiet" });
+            var d = try self.exec(&.{ "diff", "--quiet", "--ignore-submodules=all" });
+            if (d.term != .exited or d.term.exited > 1) return d;
             const has_unstaged = !d.ok();
             d.deinit(self.allocator);
             if (!has_unstaged) return null;
@@ -2801,13 +2798,6 @@ pub const Git = struct {
         if (restore.ok()) return batch.finish(self.allocator, restore);
         batch.record(self.allocator, restore);
         return batch.finish(self.allocator, try self.exec(&.{ "stash", "pop", "stash@{1}" }));
-    }
-
-    /// The top stash commit hash (`refs/stash`), or "" when there is no stash.
-    fn stashTop(self: *Git) ![]u8 {
-        var r = try self.exec(&.{ "rev-parse", "--quiet", "--verify", "refs/stash" });
-        defer r.deinit(self.allocator);
-        return self.allocator.dupe(u8, std.mem.trim(u8, r.stdout, " \t\r\n"));
     }
 
     fn resetFilePaths(self: *Git, batch: *ExecBatch, file: model.FileStatus) !?ExecResult {
@@ -2871,7 +2861,7 @@ pub fn parseStatus(allocator: std.mem.Allocator, bytes: []const u8) ![]model.Fil
         };
         errdefer file.deinit(allocator);
 
-        if (short_status[0] == 'R' or short_status[0] == 'C') {
+        if (std.mem.indexOfAny(u8, &short_status, "RC") != null) {
             if (parts.next()) |previous| {
                 file.previous_path = try allocator.dupe(u8, previous);
             }
@@ -3326,6 +3316,13 @@ test "parse porcelain status including rename" {
     try std.testing.expect(!files[1].tracked);
     try std.testing.expectEqualSlices(u8, "src/main.zig", files[2].path);
     try std.testing.expect(files[2].has_unstaged);
+}
+
+test "unstaged rename consumes the old path" {
+    const files = try parseStatus(std.testing.allocator, " R new.txt\x00old.txt\x00");
+    defer model.deinitFileStatuses(std.testing.allocator, files);
+    try std.testing.expectEqual(1, files.len);
+    try std.testing.expectEqualStrings("old.txt", files[0].previous_path.?);
 }
 
 test "parse porcelain status handles merge/rebase conflict codes" {
@@ -4121,6 +4118,8 @@ test "stashKeeping restores the same working state it stashed" {
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
     try env.put("GIT_CONFIG_SYSTEM", "/dev/null");
 
+    try env.put("GIT_AUTHOR_DATE", "2026-01-01T10:00:00Z");
+    try env.put("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z");
     const setup =
         \\set -e
         \\git init -q
@@ -4153,9 +4152,11 @@ test "stashKeeping restores the same working state it stashed" {
     var git = try Git.initAt(a, tio, &env, dir_path);
     defer git.deinit();
 
-    var kept = (try git.stashKeeping("keep")) orelse return error.ExpectedStash;
-    defer kept.deinit(a);
-    try std.testing.expect(kept.ok());
+    for (0..2) |_| {
+        var kept = (try git.stashKeeping("keep")) orelse return error.ExpectedStash;
+        defer kept.deinit(a);
+        try std.testing.expect(kept.ok());
+    }
 
     var status = try git.exec(&.{ "status", "--porcelain=v1" });
     defer status.deinit(a);
@@ -4167,6 +4168,10 @@ test "stashKeeping restores the same working state it stashed" {
     defer stash_list.deinit(a);
     try std.testing.expect(stash_list.ok());
     try std.testing.expect(std.mem.indexOf(u8, stash_list.stdout, "keep") != null);
+    var clean = try git.stashIncludingUntracked("clean");
+    defer clean.deinit(a);
+    try std.testing.expect(clean.ok());
+    try std.testing.expect(try git.stashKeeping("nothing") == null);
 }
 
 test "batch retains a failed attempt without changing fallback success" {
@@ -4196,7 +4201,7 @@ test "batch keeps prior stderr separate from a stdout-only failure" {
     try std.testing.expectEqualStrings("", failed.stderr);
 }
 
-test "dropping multiple stashes retains the output of both drops" {
+test "stash actions reject stale entries, rename safely and retain both drop results" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4228,7 +4233,30 @@ test "dropping multiple stashes retains the output of both drops" {
     try std.testing.expect(setup.term == .exited and setup.term.exited == 0);
     var git = try Git.initAt(a, io, &env, path);
     defer git.deinit();
-    var result = try git.stashDropMany(&.{ 0, 1 });
+    const stashes = try git.loadStash();
+    defer {
+        for (stashes) |*entry| entry.deinit(a);
+        a.free(stashes);
+    }
+    for ([_][]const u8{ "pop", "drop" }) |action| {
+        var stale = try git.stashAction(action, 0, stashes[1].hash);
+        defer stale.deinit(a);
+        try std.testing.expect(!stale.ok());
+    }
+    var stale_rename = try git.renameStash(0, stashes[1].hash, "wrong");
+    defer stale_rename.deinit(a);
+    try std.testing.expect(!stale_rename.ok());
+    // Rename the top, then the older entry, then restore the original order.
+    for ([_]usize{ 0, 1, 0 }, [_]usize{ 0, 1, 1 }) |i, index| {
+        var renamed = try git.renameStash(index, stashes[i].hash, "renamed");
+        defer renamed.deinit(a);
+        try std.testing.expect(renamed.ok());
+        var top = try git.exec(&.{ "stash", "list", "-1", "--format=%gs" });
+        defer top.deinit(a);
+        try std.testing.expectEqualStrings("renamed\n", top.stdout);
+    }
+    git.clearCommandLog();
+    var result = try git.stashDropMany(stashes);
     defer result.deinit(a);
     try std.testing.expect(result.ok());
     try std.testing.expect(std.mem.startsWith(u8, result.prior_stdout, "Dropped stash@{1}"));
